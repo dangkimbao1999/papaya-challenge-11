@@ -62,3 +62,7 @@ The PDF generator also creates three extra upload-only packets in `seed-data/pdf
 - [lib/server/assessment/tools.ts](/C:/Users/dangk/Documents/code-challenge-11/lib/server/assessment/tools.ts)
 - [BUSINESS_LOGIC.md](/C:/Users/dangk/Documents/code-challenge-11/BUSINESS_LOGIC.md)
 - [SYSTEM_PROMPT_AND_TOOL_DESIGN.md](/C:/Users/dangk/Documents/code-challenge-11/SYSTEM_PROMPT_AND_TOOL_DESIGN.md)
+
+## Debate
+- In my opinion, LLM is the best for unstructured and semi-structure datatype, so I think with my perceive about this challenge (since there's so many unclear things), the only section that is actually useful when applying LLM/agentic is to extract the fact from the document into structured data. Other parts of the challenge is already (or should be) a structured/deterministic data already
+- But since this challenge is to see Agent architecture, tool orchestration, domain reasoning skill, I made another version `master-v2` here to demonstrate it 
