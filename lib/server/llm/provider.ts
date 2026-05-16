@@ -1,6 +1,13 @@
 import { z } from "zod";
 
-import type { ExtractedClaimFacts, VerifiedDocument } from "@/lib/domain/types";
+import type {
+  DocumentFactExtraction,
+  DocumentType,
+  ExtractedClaimFacts,
+  ExtractedClaimFactField,
+  FactEvidence,
+  VerifiedDocument,
+} from "@/lib/domain/types";
 
 const ClaimFactsResponseSchema = z.object({
   policyId: z.string().nullable(),
@@ -15,6 +22,35 @@ const ClaimFactsResponseSchema = z.object({
   submittedAmount: z.number().nullable(),
   hospitalName: z.string().nullable(),
 });
+
+const allowedFieldsByDocumentType: Record<DocumentType, ExtractedClaimFactField[]> = {
+  CLAIM_FORM: [
+    "policyId",
+    "memberId",
+    "memberName",
+    "claimType",
+    "diagnosis",
+    "procedure",
+    "admissionDate",
+    "dischargeDate",
+    "treatmentDate",
+    "submittedAmount",
+    "hospitalName",
+  ],
+  DISCHARGE_SUMMARY: [
+    "memberName",
+    "diagnosis",
+    "procedure",
+    "admissionDate",
+    "dischargeDate",
+    "hospitalName",
+  ],
+  ITEMIZED_INVOICE: [
+    "memberName",
+    "submittedAmount",
+  ],
+  UNKNOWN: [],
+};
 
 function normalizeClaimFacts(
   parsed: z.infer<typeof ClaimFactsResponseSchema>,
@@ -34,9 +70,28 @@ function normalizeClaimFacts(
   };
 }
 
+function filterFactsForDocumentType(
+  documentType: DocumentType,
+  facts: ExtractedClaimFacts,
+): ExtractedClaimFacts {
+  const allowedFields = new Set(allowedFieldsByDocumentType[documentType] ?? []);
+  const filtered: ExtractedClaimFacts = {};
+
+  for (const [field, value] of Object.entries(facts) as Array<[ExtractedClaimFactField, ExtractedClaimFacts[ExtractedClaimFactField]]>) {
+    if (!allowedFields.has(field)) {
+      continue;
+    }
+    if (value !== undefined) {
+      filtered[field] = value as never;
+    }
+  }
+
+  return filtered;
+}
+
 export interface ClaimExtractionProvider {
   name: string;
-  extractClaimFacts(documents: VerifiedDocument[]): Promise<ExtractedClaimFacts>;
+  extractDocumentFacts(document: VerifiedDocument): Promise<DocumentFactExtraction>;
 }
 
 function compactWhitespace(value: string) {
@@ -47,12 +102,17 @@ function regexExtract(documents: VerifiedDocument[]): ExtractedClaimFacts {
   const text = compactWhitespace(documents.map((doc) => doc.extractedText).join("\n"));
 
   const match = (pattern: RegExp) => text.match(pattern)?.[1]?.trim();
+  const stopAfterName =
+    "(?= Claim Type:| Diagnosis:| Procedure:| Admission Date:| Discharge Date:| Treatment Date:| Submitted Amount:| Hospital:| Line Item:| Attending Physician:| Clinical Course:|$)";
+  const stopAfterHospital = "(?= Attending Physician:| Clinical Course:|$)";
   const amountRaw = match(/Submitted Amount:\s*([0-9]+(?:\.[0-9]{1,2})?)/i) ?? match(/Total Amount:\s*([0-9]+(?:\.[0-9]{1,2})?)/i);
 
   return {
     policyId: match(/Policy ID:\s*([A-Z0-9-]+)/i),
     memberId: match(/Member ID:\s*([A-Z0-9-]+)/i),
-    memberName: match(/Member Name:\s*([A-Za-z ]+)/i) ?? match(/Patient:\s*([A-Za-z ]+)/i),
+    memberName:
+      match(new RegExp(`Member Name:\\s*(.+?)${stopAfterName}`, "i")) ??
+      match(new RegExp(`Patient:\\s*(.+?)${stopAfterName}`, "i")),
     claimType: match(/Claim Type:\s*(INPATIENT_[A-Z_]+)/i) as ExtractedClaimFacts["claimType"],
     diagnosis: match(/Diagnosis:\s*([^:]+?)\s*(?:Procedure:|Admission Date:|Discharge Date:|Treatment Date:|Hospital:|$)/i),
     procedure: match(/Procedure:\s*([^:]+?)\s*(?:Admission Date:|Discharge Date:|Treatment Date:|Submitted Amount:|Hospital:|Clinical Course:|$)/i),
@@ -60,15 +120,24 @@ function regexExtract(documents: VerifiedDocument[]): ExtractedClaimFacts {
     dischargeDate: match(/Discharge Date:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i),
     treatmentDate: match(/Treatment Date:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i),
     submittedAmount: amountRaw ? Number(amountRaw) : undefined,
-    hospitalName: match(/Hospital:\s*([A-Za-z ]+)/i),
+    hospitalName: match(new RegExp(`Hospital:\\s*(.+?)${stopAfterHospital}`, "i")),
   };
 }
 
 class RuleBasedExtractionProvider implements ClaimExtractionProvider {
   name = "rule-based-fallback";
 
-  async extractClaimFacts(documents: VerifiedDocument[]) {
-    return regexExtract(documents);
+  async extractDocumentFacts(document: VerifiedDocument) {
+    const facts = filterFactsForDocumentType(document.detectedType, regexExtract([document]));
+    return {
+      documentId: document.id,
+      filename: document.filename,
+      documentType: document.detectedType,
+      documentStatus: document.status,
+      extractionMethod: this.name,
+      facts,
+      evidence: buildEvidence(document, facts),
+    };
   }
 }
 
@@ -93,6 +162,60 @@ function extractJsonObject(raw: string) {
   }
 
   return raw;
+}
+
+function buildSnippet(text: string, field: ExtractedClaimFactField, value: string | number) {
+  const normalizedText = compactWhitespace(text);
+  const valueString = String(value).trim();
+  const escapedValue = valueString.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const labelPatterns: Partial<Record<ExtractedClaimFactField, RegExp[]>> = {
+    policyId: [/Policy ID:\s*([A-Z0-9-]+)/i],
+    memberId: [/Member ID:\s*([A-Z0-9-]+)/i],
+    memberName: [
+      /Member Name:\s*(.+?)(?= Claim Type:| Diagnosis:| Procedure:| Admission Date:| Discharge Date:| Treatment Date:| Submitted Amount:| Hospital:| Line Item:| Attending Physician:| Clinical Course:|$)/i,
+      /Patient:\s*(.+?)(?= Claim Type:| Diagnosis:| Procedure:| Admission Date:| Discharge Date:| Treatment Date:| Submitted Amount:| Hospital:| Line Item:| Attending Physician:| Clinical Course:|$)/i,
+    ],
+    claimType: [/Claim Type:\s*(INPATIENT_[A-Z_]+)/i],
+    diagnosis: [/Diagnosis:\s*(.+?)(?:Procedure:|Admission Date:|Discharge Date:|Treatment Date:|Hospital:|$)/i],
+    procedure: [/Procedure:\s*(.+?)(?:Admission Date:|Discharge Date:|Treatment Date:|Submitted Amount:|Hospital:|Clinical Course:|$)/i],
+    admissionDate: [/Admission Date:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i],
+    dischargeDate: [/Discharge Date:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i],
+    treatmentDate: [/Treatment Date:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i],
+    submittedAmount: [/Submitted Amount:\s*([0-9]+(?:\.[0-9]{1,2})?)/i, /Total Amount:\s*([0-9]+(?:\.[0-9]{1,2})?)/i],
+    hospitalName: [/Hospital:\s*(.+?)(?= Attending Physician:| Clinical Course:|$)/i],
+  };
+
+  for (const pattern of labelPatterns[field] ?? []) {
+    const match = normalizedText.match(pattern);
+    if (match?.[0]) {
+      return match[0].trim();
+    }
+  }
+
+  const index = normalizedText.search(new RegExp(escapedValue, "i"));
+  if (index >= 0) {
+    const start = Math.max(0, index - 40);
+    const end = Math.min(normalizedText.length, index + valueString.length + 40);
+    return normalizedText.slice(start, end).trim();
+  }
+
+  return valueString;
+}
+
+function buildEvidence(document: VerifiedDocument, facts: ExtractedClaimFacts): FactEvidence[] {
+  const fields = Object.entries(facts).filter((entry): entry is [ExtractedClaimFactField, string | number] => {
+    const value = entry[1];
+    return value !== undefined && value !== null;
+  });
+
+  return fields.map(([field, value]) => ({
+    field,
+    value,
+    documentId: document.id,
+    filename: document.filename,
+    documentType: document.detectedType,
+    snippet: buildSnippet(document.extractedText, field, value),
+  }));
 }
 
 class OpenAICompatibleClaimExtractionProvider implements ClaimExtractionProvider {
@@ -120,7 +243,7 @@ class OpenAICompatibleClaimExtractionProvider implements ClaimExtractionProvider
     ].join(" ");
   }
 
-  private async extractWithRawChatJsonMode(excerpts: string) {
+  private async extractWithRawChatJsonMode(document: VerifiedDocument, excerpts: string) {
     const response = await fetch(`${this.baseURL ?? "https://api.openai.com/v1"}/chat/completions`, {
       method: "POST",
       headers: {
@@ -156,27 +279,41 @@ class OpenAICompatibleClaimExtractionProvider implements ClaimExtractionProvider
     };
     const text = payload?.choices?.[0]?.message?.content ?? "";
     const parsed = ClaimFactsResponseSchema.parse(JSON.parse(extractJsonObject(text)));
-    return normalizeClaimFacts(parsed);
+    return filterFactsForDocumentType(document.detectedType, normalizeClaimFacts(parsed));
   }
 
-  async extractClaimFacts(documents: VerifiedDocument[]) {
-    const excerpts = documents
-      .filter((doc) => doc.status !== "UNREADABLE")
-      .slice(0, 3)
-      .map((doc) => `Document: ${doc.filename}\nType: ${doc.detectedType}\nExcerpt:\n${doc.extractedText.slice(0, 1800)}`)
-      .join("\n\n---\n\n");
+  async extractDocumentFacts(document: VerifiedDocument) {
+    const excerpts = `Document: ${document.filename}\nType: ${document.detectedType}\nExcerpt:\n${document.extractedText.slice(0, 1800)}`;
 
     try {
-      return await this.extractWithRawChatJsonMode(excerpts);
+      const facts = await this.extractWithRawChatJsonMode(document, excerpts);
+      return {
+        documentId: document.id,
+        filename: document.filename,
+        documentType: document.detectedType,
+        documentStatus: document.status,
+        extractionMethod: this.name,
+        facts,
+        evidence: buildEvidence(document, facts),
+      };
     } catch (error) {
       const providerMessage =
         error instanceof Error ? error.message : "Unknown custom provider error";
       if (this.onError === "FALLBACK_TO_RULE_BASED") {
-        return regexExtract(documents);
+        const facts = filterFactsForDocumentType(document.detectedType, regexExtract([document]));
+        return {
+          documentId: document.id,
+          filename: document.filename,
+          documentType: document.detectedType,
+          documentStatus: document.status,
+          extractionMethod: "rule-based-fallback-after-provider-error",
+          facts,
+          evidence: buildEvidence(document, facts),
+        };
       }
 
       throw new Error(
-        `Custom provider extraction failed for model "${this.model}" at "${this.baseURL ?? "default base URL"}": ${providerMessage}`,
+        `Custom provider extraction failed for document "${document.filename}" using model "${this.model}" at "${this.baseURL ?? "default base URL"}": ${providerMessage}`,
       );
     }
   }

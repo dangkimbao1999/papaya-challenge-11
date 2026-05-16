@@ -37,23 +37,6 @@ Next.js full-stack demo for deterministic health insurance claim assessment from
 
 If `LLM_PROVIDER_MODE` is left as `RULE_BASED`, the app uses a deterministic regex extraction provider and does not call any external LLM. If you want a hosted model, switch to `CUSTOM_OPENAI_COMPATIBLE` and fill in the provider base URL, API key, and model. By default, custom-provider failures fall back to the deterministic extractor via `LLM_PROVIDER_ON_ERROR=FALLBACK_TO_RULE_BASED`, which keeps seeded demos running even if the gateway rejects structured requests.
 
-## Seeded outcomes
-
-- `case-approve-appendectomy` -> `APPROVE`
-- `case-reject-diabetes-endorsement` -> `REJECT`
-- `case-request-more-info-missing-invoice` -> `REQUEST_MORE_INFO`
-- `case-reject-basic-plan-waiting-period` -> `REJECT`
-- `case-approve-family-plus-pneumonia` -> `APPROVE`
-- `case-approve-executive-elite-zero-copay` -> `APPROVE`
-
-## Additional upload test packets
-
-The PDF generator also creates three extra upload-only packets in `seed-data/pdfs`:
-
-- `case4-*` -> expected `REJECT` because `POL-4004` is expired on the treatment date
-- `case5-*` -> expected `REQUEST_MORE_INFO` because the itemized invoice is incomplete
-- `case6-*` -> expected `REJECT` because elective rhinoplasty is excluded and not medically necessary
-
 ## Key files
 
 - [app/page.tsx](/C:/Users/dangk/Documents/code-challenge-11/app/page.tsx)
@@ -62,3 +45,7 @@ The PDF generator also creates three extra upload-only packets in `seed-data/pdf
 - [lib/server/assessment/tools.ts](/C:/Users/dangk/Documents/code-challenge-11/lib/server/assessment/tools.ts)
 - [BUSINESS_LOGIC.md](/C:/Users/dangk/Documents/code-challenge-11/BUSINESS_LOGIC.md)
 - [SYSTEM_PROMPT_AND_TOOL_DESIGN.md](/C:/Users/dangk/Documents/code-challenge-11/SYSTEM_PROMPT_AND_TOOL_DESIGN.md)
+
+## Debate
+- In my opinion, LLM is the best for unstructured and semi-structure datatype, so I think with my perceive about this challenge (since there's so many unclear things), the only section that is actually useful when applying LLM/agentic is to extract the fact from the document into structured data. Other parts of the challenge is already (or should be) a structured/deterministic data already
+- But since this challenge is to see Agent architecture, tool orchestration, domain reasoning skill, I made another version `master-v2` here to demonstrate it 

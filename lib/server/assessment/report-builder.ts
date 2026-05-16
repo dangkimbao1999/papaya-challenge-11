@@ -3,7 +3,9 @@ import type {
   AssessmentReport,
   BenefitCalculationResult,
   Citation,
+  DocumentFactExtraction,
   ExtractedClaimFacts,
+  FactReconciliation,
   LookupPolicyResult,
   MedicalNecessityResult,
   RecommendationReason,
@@ -16,17 +18,51 @@ interface ReportInput {
   source: "SEEDED_CASE" | "UPLOAD";
   seededCaseId?: string;
   verifiedDocuments: VerifiedDocument[];
+  documentFactExtractions: DocumentFactExtraction[];
+  reconciliation?: FactReconciliation;
   extractedClaimFacts: ExtractedClaimFacts;
   policyResult: LookupPolicyResult;
   medicalNecessityResult: MedicalNecessityResult;
   benefitCalculation?: BenefitCalculationResult;
 }
 
+const materialConflictFields = new Set([
+  "policyId",
+  "memberId",
+  "claimType",
+  "diagnosis",
+  "procedure",
+  "treatmentDate",
+  "submittedAmount",
+]);
+
 function buildReasons(input: ReportInput): { outcome: AssessmentOutcome; reasons: RecommendationReason[] } {
-  const { verifiedDocuments, policyResult, medicalNecessityResult, benefitCalculation } = input;
+  const { verifiedDocuments, policyResult, medicalNecessityResult, benefitCalculation, reconciliation } = input;
   const policyTerms = policyResult.productTerms;
   const claimType = input.extractedClaimFacts.claimType;
   const reasons: RecommendationReason[] = [];
+  const materialConflicts =
+    reconciliation?.conflicts.filter((conflict) => materialConflictFields.has(conflict.field)) ?? [];
+
+  if (materialConflicts.length > 0) {
+    reasons.push({
+      code: "CONTRADICTING_EVIDENCE",
+      message: `The submitted packet contains conflicting evidence for: ${materialConflicts
+        .map((conflict) => conflict.field)
+        .join(", ")}.`,
+      citations: policyTerms?.moreInfoRules ?? [],
+    });
+    return { outcome: "REQUEST_MORE_INFO", reasons };
+  }
+
+  if (reconciliation && reconciliation.missingCriticalFields.length > 0) {
+    reasons.push({
+      code: "INSUFFICIENT_FACTS",
+      message: `Core claim facts could not be consistently verified: ${reconciliation.missingCriticalFields.join(", ")}.`,
+      citations: policyTerms?.moreInfoRules ?? [],
+    });
+    return { outcome: "REQUEST_MORE_INFO", reasons };
+  }
 
   if (policyTerms && claimType) {
     const requiredDocs = policyTerms.requiredDocuments[claimType].documentTypes;
@@ -135,6 +171,13 @@ export function buildAssessmentReport(input: ReportInput): AssessmentReport {
     seededCaseId: input.seededCaseId,
     outcome: recommendation.outcome,
     documentReview: input.verifiedDocuments,
+    documentFactExtractions: input.documentFactExtractions,
+    reconciliation: input.reconciliation ?? {
+      facts: input.extractedClaimFacts,
+      selectedFactEvidence: {},
+      conflicts: [],
+      missingCriticalFields: [],
+    },
     policyVerification: input.policyResult,
     medicalNecessity: input.medicalNecessityResult,
     benefitCalculation: input.benefitCalculation,
@@ -143,4 +186,3 @@ export function buildAssessmentReport(input: ReportInput): AssessmentReport {
     policyCitations,
   };
 }
-

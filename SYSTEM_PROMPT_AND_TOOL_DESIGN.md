@@ -2,139 +2,189 @@
 
 ## Architecture
 
-This demo is a single Next.js full-stack application with three main layers:
+The app is a single Next.js full-stack demo with four cooperating parts:
 
-1. Web UI
-- Lets the user choose seeded cases or upload text-based PDF packets
-- Sends files to the backend through `POST /api/assessments`
-- Renders the structured assessment report and trace logs
+1. UI layer
+- upload text-based PDFs or choose seeded cases
+- render an assessor-first structured assessment report
+- render node/tool traces, per-document extracted facts, and reconciliation output
 
-2. Assessment engine
-- Runs on the server inside the Next.js app
-- Uses LangGraph to orchestrate a fixed, explicit sequence of assessment steps
-- Produces a deterministic final outcome: `APPROVE`, `REJECT`, or `REQUEST_MORE_INFO`
+2. Orchestration layer
+- LangGraph controls the claim workflow as an explicit sequence of deterministic steps
+- no open-ended tool loop is used
+- every important intermediate result is traceable
 
-3. Knowledge and policy layer
-- Product terms live in markdown files under `knowledge-base/products`
-- Medical necessity guidance lives in markdown under `knowledge-base/medical-necessity`
-- Member policies and seeded cases live in in-memory TypeScript objects
+3. Domain layer
+- policy instances live in an in-memory store
+- product terms live in markdown files under `knowledge-base/products`
+- medical necessity guidance lives in markdown under `knowledge-base/medical-necessity`
 
-The design intentionally avoids a database and avoids using an LLM for decisioning. The only non-deterministic component is a tightly-scoped extraction step that can be backed by a custom OpenAI-compatible provider.
-**Note**: LLM is very useful for handling unstructured data, but applying LLM in structured data bring on additional risks that the insurtech application should not take, so I decided to follow the safe way, only apply LLM where necessary.
+4. Extraction layer
+- a custom OpenAI-compatible provider can convert document text into structured facts
+- this is the only place where an LLM is allowed to participate
+- all adjudication remains deterministic
 
-### Product vs policy separation
+## Product vs Policy Modeling
 
 The system separates:
 
 - Product
-  Common insurance terms shared by all members on that plan
-  Examples: covered claim types, annual limits, copay tables, waiting periods, required documents, general exclusions
+  Shared insurance plan rules such as covered claim types, annual limits, copay rules, waiting periods, required documents, and general exclusions.
 
 - Policy
-  Member-specific instance of a product
-  Examples: member identity, effective dates, selected copay tier, prior usage, endorsements
+  A member-specific instance of a product with member id, coverage period, selected copay tier, endorsements, and prior benefit usage.
 
-This matters because:
+This separation matters because:
 
-- product clauses are retrieved from markdown and cited in the report
-- member-specific exceptions such as endorsements are stored with the policy record
-- a claim decision can combine both shared plan rules and member-specific adjustments
+- product knowledge is reusable across many members
+- policy-specific endorsements can override or narrow coverage
+- reports can cite shared plan clauses separately from member-specific conditions
 
-### Deterministic decision ownership
+## Deterministic Decision Ownership
 
-The final outcome is never decided by the LLM.
+The final outcome is never chosen by the LLM.
 
-Instead:
+The system uses deterministic logic for:
 
-- document sufficiency is decided by deterministic checks
-- policy coverage checks are deterministic
-- medical necessity matching is deterministic against markdown rules
-- financial math is deterministic
-- final recommendation is deterministic in a fixed decision tree
+- document completeness
+- document type checks
+- policy lookup
+- coverage period checks
+- waiting period checks
+- exclusion checks
+- medical necessity matching
+- benefit calculation
+- recommendation precedence
 
-This is the main anti-hallucination design choice in the app.
+The LLM is limited to extracting facts from semi-structured document text.
 
 ## End-To-End Flow
 
-### 1. Upload or seeded selection
+### 1. Input ingestion
 
 The frontend either:
 
-- sends a selected seeded case id, or
-- uploads one or more PDF files through `FormData`
+- sends a seeded case id, or
+- uploads multiple PDF files through `FormData`
 
-The backend converts these inputs into an in-memory list of `UploadedDocument` objects.
+The backend converts them into in-memory `UploadedDocument` objects.
 
-### 2. LangGraph orchestration
+### 2. LangGraph nodes
 
-The server creates a LangGraph workflow with these nodes:
+The assessment engine runs these nodes in order:
 
 1. `verifyDocuments`
-2. `extractFacts`
-3. `lookupPolicy`
-4. `checkMedicalNecessity`
-5. `calculateBenefit`
-6. `buildReport`
+2. `extractFactsPerDocument`
+3. `reconcileFacts`
+4. `lookupPolicy`
+5. `checkMedicalNecessity`
+6. `calculateBenefit`
+7. `buildReport`
 
-This order is intentional and matches the challenge requirement that tools be called in a logical sequence.
+This is intentionally explicit so reviewers can inspect the workflow step by step.
 
-### 3. Document verification
+### 3. `verifyDocuments`
 
-Each PDF is processed individually:
+Each submitted PDF is processed individually:
 
 - extract text from the PDF
 - detect likely document type
-- check completeness signals
-- assign a status such as `COMPLETE`, `INCOMPLETE`, `UNREADABLE`, or `MISMATCHED_TYPE`
+- evaluate completeness signals
+- mark the document as `COMPLETE`, `INCOMPLETE`, `UNREADABLE`, or `MISMATCHED_TYPE`
 
-All documents are checked. None are skipped.
+All submitted documents are checked. None are skipped.
 
-### 4. Claim fact extraction
+### 4. `extractFactsPerDocument`
 
-After document verification, the system extracts structured claim facts such as:
+Each readable document is passed through the extraction provider independently.
 
-- `policyId`
-- `memberId`
-- `claimType`
-- `diagnosis`
-- `procedure`
-- `treatmentDate`
-- `submittedAmount`
+The output is not a single packet-level fact object. Instead, the engine stores:
 
-This step can use:
+- extracted facts per document
+- the extraction method used
+- provenance evidence for each extracted field
 
-- `OpenAICompatibleClaimExtractionProvider`
-- or `RuleBasedExtractionProvider` as fallback
+Each evidence item includes:
 
-The extraction step is deliberately narrow: it only turns text into structured facts. It does not interpret coverage or decide outcomes.
+- field name
+- value
+- source document id
+- source filename
+- source document type
+- supporting snippet
 
-### 5. Policy lookup
+This is a meaningful architecture upgrade because it makes the system auditable at the fact level rather than only at the final report level.
 
-Using the extracted `policyId`, the engine:
+### 5. `reconcileFacts`
 
-- loads the member policy from the in-memory policy store
-- loads the referenced product plan from markdown
-- checks whether the treatment date is inside the active coverage window
+After per-document extraction, the system reconciles the packet into one canonical claim fact set.
+
+This reconciliation step:
+
+- selects preferred evidence per field based on document-type priority
+- detects contradictions across documents
+- records missing critical fields
+
+Examples of contradictions:
+
+- different amounts between claim form and invoice
+- different diagnosis values across documents
+- different treatment dates across sources
+
+If contradictions exist, the engine still records the best available selected fact per field, but the final decision tree can deterministically downgrade the packet to `REQUEST_MORE_INFO`.
+
+This is the main anti-hallucination and anti-silent-failure safeguard added in the upgraded architecture.
+
+### 5a. deterministic extraction guardrails
+
+To prevent LLM extraction from introducing unstable or misleading facts, the engine applies two deterministic guardrails after extraction:
+
+- document-type field filtering
+  Each document type is only allowed to contribute fields that make business sense.
+  Example:
+  - claim forms may contribute full claim facts
+  - discharge summaries may contribute clinical and stay-related facts
+  - itemized invoices may contribute member name and billed amount only
+
+- material conflict filtering
+  Not every disagreement should trigger `REQUEST_MORE_INFO`.
+  Only conflicts on material fields are treated as decision-blocking:
+  - `policyId`
+  - `memberId`
+  - `claimType`
+  - `diagnosis`
+  - `procedure`
+  - `treatmentDate`
+  - `submittedAmount`
+
+This prevents low-value differences such as non-critical formatting variance from overriding an otherwise correct deterministic decision.
+
+### 6. `lookupPolicy`
+
+Using the reconciled `policyId`, the engine:
+
+- loads the policy instance from the in-memory store
+- loads the referenced product terms from markdown
+- checks active coverage on treatment date
 - checks whether the claim type is covered
 - checks waiting periods
-- checks product exclusions and member-specific endorsements
+- checks product exclusions and policy endorsements
+- gathers citations for all relevant clauses
 
-Relevant clauses are attached as citations.
+### 7. `checkMedicalNecessity`
 
-### 6. Medical necessity
+Using reconciled diagnosis and procedure values, the engine queries the medical necessity markdown rules.
 
-Using the extracted diagnosis and procedure, the engine queries the medical necessity markdown rules.
-
-This is implemented as lightweight lexical retrieval rather than embeddings/vector search because:
+This uses lightweight lexical retrieval instead of embeddings because:
 
 - the knowledge base is small
 - the rules are explicit
-- lexical matching is simpler to trace
-- the challenge does not require semantic retrieval infrastructure
+- lexical matching is transparent
+- the challenge benefits more from traceability than from retrieval complexity
 
-### 7. Benefit calculation
+### 8. `calculateBenefit`
 
-If the prerequisite data exists, the engine calculates:
+If sufficient data is available, the engine calculates:
 
 - submitted amount
 - eligible amount
@@ -143,56 +193,58 @@ If the prerequisite data exists, the engine calculates:
 - member responsibility
 - remaining limit after claim
 
-This math is fully deterministic and rounded to two decimals.
+This step is fully deterministic and uses fixed rounding rules.
 
-### 8. Final report construction
+### 9. `buildReport`
 
-The report builder applies a deterministic decision tree:
+The report builder applies a deterministic decision precedence:
 
-- `REQUEST_MORE_INFO` if required documents are missing, unreadable, incomplete, mismatched, or key claim data cannot be verified
-- `REJECT` if policy, coverage, exclusion, waiting period, necessity, or limit rules fail after documents are sufficient
-- `APPROVE` only if everything passes and a payable covered amount remains
+1. request more info for material contradictions or missing critical facts
+2. request more info for missing, unreadable, incomplete, or mismatched required documents
+3. reject for inactive policy, uncovered claim type, waiting period failure, exclusion, medical necessity failure, or exhausted limit
+4. approve only if all checks pass and a payable amount remains
 
-The response returned to the frontend contains:
+The returned report includes:
 
-- structured report
-- extracted facts
 - document review
-- citations
+- per-document fact extractions
+- reconciliation output
+- policy verification
+- medical necessity result
 - benefit calculation
-- full tool and node trace logs
+- recommendation and citations
+- trace logs
 
 ## System Prompt Design
 
 ### Role of the prompt
 
-The prompt is not a general “insurance assessor agent” prompt.
+The prompt is deliberately narrow.
 
-It is a constrained extraction prompt whose only job is:
+It is not a general "insurance assessor" prompt. It is only an extraction prompt that tells the model to:
 
-- read already-verified document excerpts
-- extract explicitly stated claim facts
+- read one verified document excerpt
+- extract only explicitly stated claim facts
 - return JSON only
-- leave unsupported fields as `null`
+- use `null` for unsupported fields
+- avoid all inference
 
-The prompt explicitly forbids:
+The prompt explicitly disallows:
 
-- inferring missing facts
 - applying policy logic
-- recommending approve or reject
+- deciding approve or reject
+- guessing missing values
 
-This keeps the model in a small, low-risk lane.
+### Why the prompt is constrained
 
-### Why not give the model the whole assessment task
+This challenge is about architecture, orchestration, and domain reasoning. Letting the model perform adjudication would weaken:
 
-The challenge asks for traceability, policy citations, and deterministic financial math. If the model were allowed to reason over the entire claim:
+- determinism
+- reproducibility
+- auditability
+- clause traceability
 
-- coverage logic could drift
-- exclusions could be hallucinated
-- calculations could become inconsistent
-- decisions could stop being reproducible
-
-So the prompt is intentionally narrow and operational, not agentic in the broad sense.
+So the system prompt intentionally keeps the LLM in a small, low-risk role.
 
 ## Tool Design Decisions
 
@@ -201,119 +253,145 @@ So the prompt is intentionally narrow and operational, not agentic in the broad 
 Responsibilities:
 
 - extract text from text-based PDFs
-- detect document type from filename plus extracted text
-- determine whether the document is complete enough to use
-- surface issues such as unreadable or mismatched files
+- classify the document type
+- check whether the document is readable and sufficiently complete
 
-Design rationale:
+Why it exists:
 
-- the engine should not trust uploaded filenames alone
-- the document sufficiency check should happen before policy and benefit logic
-- unreadable PDFs must be explicitly surfaced as `UNREADABLE` instead of silently failing
+- the engine should not trust filenames alone
+- document sufficiency must be evaluated before adjudication
+- unreadable evidence must surface clearly, not fail silently
+
+### `extractDocumentFacts(document)`
+
+Responsibilities:
+
+- transform one verified document into a structured fact object
+- return field-level provenance evidence
+
+Why it exists:
+
+- extraction is more reliable and more traceable per document than across the entire packet at once
+- provenance becomes explicit
+- contradictions can be detected later in a deterministic reconciliation step
+- post-extraction field filtering can deterministically reject implausible fields for that document type
+
+### `reconcileFacts(extractions)`
+
+Responsibilities:
+
+- build packet-level canonical facts from multiple document-level fact sets
+- pick the preferred source per field
+- detect conflicting evidence
+- identify missing critical fields
+
+Why it exists:
+
+- this is the core architecture upgrade that turns the system from a simple pipeline into a fact-aware adjudication engine
+- it improves domain robustness without delegating judgment to an LLM
 
 ### `lookupPolicy(policyId)`
 
 Responsibilities:
 
-- retrieve the member policy instance from the in-memory store
-- retrieve the product terms from markdown
-- evaluate coverage period, claim type coverage, waiting period, and exclusions
-- return citations that can later support the recommendation
+- retrieve policy instance
+- load product terms
+- check coverage, claim type, waiting period, and exclusions
+- attach citations
 
-Design rationale:
+Why it exists:
 
-- prevents hallucinated policy clauses
-- keeps product rules reusable across many policies
-- makes recommendation text traceable to exact clauses
+- policy rules must come from authoritative stored data, not model memory
+- product clauses and policy endorsements must remain separate and inspectable
 
 ### `checkMedicalNecessity(diagnosis, procedure)`
 
 Responsibilities:
 
-- query the medical guideline markdown
-- match diagnosis and procedure to a supported rule
-- return a deterministic boolean result plus matched citation when available
+- query medical guideline markdown
+- return a deterministic yes or no with matched citation if available
 
-Design rationale:
+Why it exists:
 
-- medical necessity is a separate concept from coverage
-- making it its own tool keeps the report structure aligned with real claims review
+- medical necessity is a separate adjudication dimension from financial coverage
+- keeping it isolated makes the report structure clearer
 
 ### `calculateBenefit(policyId, claimType, amount)`
 
 Responsibilities:
 
-- apply plan limit and prior utilization
-- apply member copay tier
+- apply remaining limit and copay
 - compute covered amount and member responsibility
 
-Design rationale:
+Why it exists:
 
-- benefit math should be isolated from extraction and policy lookup
-- deterministic calculations are easy to test and audit
+- financial math should never be model-generated
+- deterministic arithmetic is easier to test, verify, and audit
 
-### `buildReport`
+### `buildReport(...)`
 
 Responsibilities:
 
-- assemble the final structured report
-- apply deterministic recommendation ordering
-- aggregate supporting citations
+- combine all prior outputs
+- apply final deterministic precedence rules
+- assemble the final report and citations
 
-Design rationale:
+Why it exists:
 
-- one place owns the final recommendation logic
-- keeps the LangGraph nodes composable and easy to inspect
+- one place should own the final recommendation logic
+- it keeps the workflow debuggable and reproducible
 
-## Why LangGraph Was Used
+## LLM Provider Design
 
-LangGraph is used here as an explicit workflow orchestrator rather than a free-form agent framework.
+The app uses two extraction implementations:
 
-That choice gives:
+- `OpenAICompatibleClaimExtractionProvider`
+- `RuleBasedExtractionProvider`
 
-- a visible fixed sequence of nodes
-- easier trace logging
-- simpler debugging
-- a cleaner boundary between extraction and deterministic decision logic
+The custom provider path uses a raw OpenAI-compatible `POST /chat/completions` request with:
 
-The graph is intentionally linear because the business flow is linear. This keeps the system easier to review than a more open-ended tool-calling agent loop.
+- `temperature: 0`
+- `response_format: { type: "json_object" }`
 
-## Why Markdown KB Instead Of a Database or Vector Store
+This was chosen because OpenAI-compatible routers vary in support for newer or helper-driven SDK surfaces.
 
-Markdown was chosen because it is: sufficient for a small RAG-like demo
+If the custom provider fails:
 
-The app simulates RAG by:
+- `LLM_PROVIDER_ON_ERROR=FALLBACK_TO_RULE_BASED` falls back to regex extraction
+- `LLM_PROVIDER_ON_ERROR=THROW` fails loudly for debugging
 
-- parsing markdown clauses into structured records
-- retrieving relevant clauses with lexical scoring
-- citing those clauses in the final report
+The fallback exists for operational robustness, but the intended primary path in custom-provider mode is still LLM-based extraction.
 
-This is intentionally lightweight but still demonstrates the right separation of concerns.
+## Anti-Hallucination Safeguards
 
-## Error Handling and Fallback Strategy
+The upgraded architecture reduces hallucination risk through several boundaries:
 
-For extraction:
-
-- custom provider mode uses a raw OpenAI-compatible `chat/completions` request with `response_format: { type: "json_object" }`
-- if the custom provider fails and `LLM_PROVIDER_ON_ERROR=FALLBACK_TO_RULE_BASED`, the app falls back to deterministic regex extraction
-- if `LLM_PROVIDER_ON_ERROR=THROW`, the request fails loudly for debugging
-
-This choice was made because OpenAI-compatible gateways often vary in how much of the official API surface they support.
+1. The LLM only extracts facts from document text.
+2. The LLM works per document, not over the whole adjudication.
+3. Every chosen fact can carry source provenance.
+4. Extracted fields are filtered deterministically by document type.
+5. Only material contradictions can override the normal decision path.
+6. Policy and necessity checks are rule-based.
+7. Final decisioning is deterministic.
 
 ## Key Trade-Offs
 
 ### Trade-off 1: constrained LLM use vs convenience
 
-Using the model only for extraction is safer and more reproducible, but it means the deterministic rules must be modeled carefully in code.
+Using the model only for extraction is safer and more reviewable, but it requires more explicit domain logic in code.
 
-### Trade-off 2: lexical retrieval vs semantic retrieval
+### Trade-off 2: lexical retrieval vs embeddings
 
-Lexical retrieval is simpler and more transparent, but less flexible than embedding-based search for large or messy knowledge bases.
+Lexical retrieval is simpler and easier to inspect, but less flexible than semantic retrieval for very large or noisy knowledge bases.
 
 ### Trade-off 3: in-memory policy store vs database
 
-In-memory storage is fine for a local demo and makes behavior deterministic, but it is not suitable for multi-user persistence or production workloads.
+The in-memory store is excellent for a local deterministic demo, but not a production persistence model.
 
-### Trade-off 4: text-based PDF only
+### Trade-off 4: text-based PDFs only
 
-Skipping OCR keeps the system simpler and aligned with the challenge scope, but it means scanned PDFs are intentionally unsupported and must fail as unreadable.
+Skipping OCR keeps the system focused and deterministic, but intentionally excludes scanned-document support.
+
+### Trade-off 5: document-level extraction complexity
+
+Per-document extraction plus reconciliation is more work than a single packet-level extraction call, but it is a real upgrade because it supports provenance, contradiction handling, and safer domain reasoning.

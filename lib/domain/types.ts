@@ -127,6 +127,39 @@ export interface ExtractedClaimFacts {
   hospitalName?: string;
 }
 
+export type ExtractedClaimFactField = keyof ExtractedClaimFacts;
+
+export interface FactEvidence {
+  field: ExtractedClaimFactField;
+  value: string | number;
+  documentId: string;
+  filename: string;
+  documentType: DocumentType;
+  snippet: string;
+}
+
+export interface DocumentFactExtraction {
+  documentId: string;
+  filename: string;
+  documentType: DocumentType;
+  documentStatus: DocumentStatus;
+  extractionMethod: string;
+  facts: ExtractedClaimFacts;
+  evidence: FactEvidence[];
+}
+
+export interface FactConflict {
+  field: ExtractedClaimFactField;
+  values: FactEvidence[];
+}
+
+export interface FactReconciliation {
+  facts: ExtractedClaimFacts;
+  selectedFactEvidence: Partial<Record<ExtractedClaimFactField, FactEvidence>>;
+  conflicts: FactConflict[];
+  missingCriticalFields: ExtractedClaimFactField[];
+}
+
 export interface LookupPolicyResult {
   policyFound: boolean;
   policy?: PolicyRecord;
@@ -163,6 +196,8 @@ export interface BenefitCalculationResult {
 export interface RecommendationReason {
   code:
     | "MISSING_DOCUMENTS"
+    | "CONTRADICTING_EVIDENCE"
+    | "INSUFFICIENT_FACTS"
     | "POLICY_INACTIVE"
     | "CLAIM_TYPE_NOT_COVERED"
     | "WAITING_PERIOD"
@@ -190,6 +225,8 @@ export interface AssessmentReport {
   seededCaseId?: string;
   outcome: AssessmentOutcome;
   documentReview: VerifiedDocument[];
+  documentFactExtractions: DocumentFactExtraction[];
+  reconciliation: FactReconciliation;
   policyVerification: LookupPolicyResult;
   medicalNecessity: MedicalNecessityResult;
   benefitCalculation?: BenefitCalculationResult;

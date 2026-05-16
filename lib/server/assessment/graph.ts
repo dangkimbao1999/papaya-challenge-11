@@ -3,13 +3,16 @@ import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import type {
   AssessmentReport,
   BenefitCalculationResult,
+  DocumentFactExtraction,
   ExtractedClaimFacts,
+  FactReconciliation,
   LookupPolicyResult,
   MedicalNecessityResult,
   UploadedDocument,
   VerifiedDocument,
 } from "@/lib/domain/types";
 import { buildAssessmentReport } from "@/lib/server/assessment/report-builder";
+import { reconcileClaimFacts } from "@/lib/server/assessment/reconcile";
 import type { TraceCollector } from "@/lib/server/assessment/trace";
 import { calculateBenefit, checkMedicalNecessity, lookupPolicy, verifyDocument } from "@/lib/server/assessment/tools";
 import type { ClaimExtractionProvider } from "@/lib/server/llm/provider";
@@ -21,6 +24,13 @@ const AssessmentState = Annotation.Root({
   verifiedDocuments: Annotation<VerifiedDocument[]>({
     reducer: (_current, incoming) => incoming,
     default: () => [],
+  }),
+  documentFactExtractions: Annotation<DocumentFactExtraction[]>({
+    reducer: (_current, incoming) => incoming,
+    default: () => [],
+  }),
+  reconciliation: Annotation<FactReconciliation | undefined>({
+    reducer: (_current, incoming) => incoming,
   }),
   extractedClaimFacts: Annotation<ExtractedClaimFacts>({
     reducer: (_current, incoming) => incoming,
@@ -66,15 +76,48 @@ export function createAssessmentGraph(deps: GraphDependencies) {
     return { verifiedDocuments };
   };
 
-  const extractFactsNode = async (state: typeof AssessmentState.State) => {
-    const extractedClaimFacts = await deps.extractionProvider.extractClaimFacts(state.verifiedDocuments);
+  const extractFactsPerDocumentNode = async (state: typeof AssessmentState.State) => {
+    const documentFactExtractions: DocumentFactExtraction[] = [];
+    for (const document of state.verifiedDocuments.filter((item) => item.status !== "UNREADABLE")) {
+      documentFactExtractions.push(await deps.extractionProvider.extractDocumentFacts(document));
+    }
+
     deps.trace.add(
-      "llm.extractClaimFacts",
+      "llm.extractFactsPerDocument",
       "LLM",
       { provider: deps.extractionProvider.name, verifiedCount: state.verifiedDocuments.length },
-      extractedClaimFacts,
+      documentFactExtractions.map((extraction) => ({
+        documentId: extraction.documentId,
+        filename: extraction.filename,
+        facts: extraction.facts,
+        extractionMethod: extraction.extractionMethod,
+      })),
     );
-    return { extractedClaimFacts };
+    return { documentFactExtractions };
+  };
+
+  const reconcileFactsNode = async (state: typeof AssessmentState.State) => {
+    const reconciliation = reconcileClaimFacts(state.documentFactExtractions);
+    deps.trace.add(
+      "node.reconcileFacts",
+      "NODE",
+      { extractionCount: state.documentFactExtractions.length },
+      {
+        facts: reconciliation.facts,
+        conflicts: reconciliation.conflicts.map((conflict) => ({
+          field: conflict.field,
+          values: conflict.values.map((value) => ({
+            value: value.value,
+            filename: value.filename,
+          })),
+        })),
+        missingCriticalFields: reconciliation.missingCriticalFields,
+      },
+    );
+    return {
+      reconciliation,
+      extractedClaimFacts: reconciliation.facts,
+    };
   };
 
   const lookupPolicyNode = async (state: typeof AssessmentState.State) => {
@@ -105,7 +148,7 @@ export function createAssessmentGraph(deps: GraphDependencies) {
   };
 
   const buildReportNode = async (state: typeof AssessmentState.State) => {
-    if (!state.policyResult || !state.medicalNecessityResult) {
+    if (!state.policyResult || !state.medicalNecessityResult || !state.reconciliation) {
       throw new Error("Assessment prerequisites are missing before report generation.");
     }
 
@@ -114,6 +157,8 @@ export function createAssessmentGraph(deps: GraphDependencies) {
       source: state.source,
       seededCaseId: state.seededCaseId,
       verifiedDocuments: state.verifiedDocuments,
+      documentFactExtractions: state.documentFactExtractions,
+      reconciliation: state.reconciliation,
       extractedClaimFacts: state.extractedClaimFacts,
       policyResult: state.policyResult,
       medicalNecessityResult: state.medicalNecessityResult,
@@ -132,18 +177,19 @@ export function createAssessmentGraph(deps: GraphDependencies) {
 
   return new StateGraph(AssessmentState)
     .addNode("verifyDocuments", verifyDocumentsNode)
-    .addNode("extractFacts", extractFactsNode)
+    .addNode("extractFactsPerDocument", extractFactsPerDocumentNode)
+    .addNode("reconcileFacts", reconcileFactsNode)
     .addNode("lookupPolicy", lookupPolicyNode)
     .addNode("checkMedicalNecessity", medicalNecessityNode)
     .addNode("calculateBenefit", calculateBenefitNode)
     .addNode("buildReport", buildReportNode)
     .addEdge(START, "verifyDocuments")
-    .addEdge("verifyDocuments", "extractFacts")
-    .addEdge("extractFacts", "lookupPolicy")
+    .addEdge("verifyDocuments", "extractFactsPerDocument")
+    .addEdge("extractFactsPerDocument", "reconcileFacts")
+    .addEdge("reconcileFacts", "lookupPolicy")
     .addEdge("lookupPolicy", "checkMedicalNecessity")
     .addEdge("checkMedicalNecessity", "calculateBenefit")
     .addEdge("calculateBenefit", "buildReport")
     .addEdge("buildReport", END)
     .compile();
 }
-
