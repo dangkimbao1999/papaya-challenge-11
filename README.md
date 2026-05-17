@@ -64,5 +64,9 @@ The PDF generator also creates three extra upload-only packets in `seed-data/pdf
 - [SYSTEM_PROMPT_AND_TOOL_DESIGN.md](/C:/Users/dangk/Documents/code-challenge-11/SYSTEM_PROMPT_AND_TOOL_DESIGN.md)
 
 ## Debate
-- In my opinion, LLM is the best for unstructured and semi-structure datatype, so I think with my perceive about this challenge (since there's so many unclear things), the only section that is actually useful when applying LLM/agentic is to extract the fact from the document into structured data. Other parts of the challenge is already (or should be) a structured/deterministic data already
+- In my opinion, LLM is the best for unstructured and semi-structure datatype, so I think with my perceive on this challenge (since there's so many unclear things), the only section that is actually useful when applying LLM/agentic is to extract the fact from the document into structured data. Other parts of the challenge is already (or should be) a structured/deterministic data already
 - But since this challenge is to see Agent architecture, tool orchestration, domain reasoning skill, I made another version `master-v2` here to demonstrate it 
+- I am assuming foundation model is not having enough knowledge to decide on medical decision, so I made RAG-like and a knowledge base for such info.  
+- I am assuming PDF are text-based one and semi-structured, which means label and context have enough and straightforward information to extract. If the document is totally arbitrary and take several thinking step to extract the information then not supported yet 
+- Some cases are unclear, like mismatch information between documentations within a submission, then what is the report's result here ?
+- I am not so sure about the policy terms and format here, so I am treating it as structured data 
