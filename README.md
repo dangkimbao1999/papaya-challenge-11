@@ -35,7 +35,6 @@ Next.js full-stack demo for deterministic health insurance claim assessment from
 4. Start the app: `npm run dev`
 5. Open [http://localhost:3000](http://localhost:3000)
 
-If `LLM_PROVIDER_MODE` is left as `RULE_BASED`, the app uses a deterministic regex extraction provider and does not call any external LLM. If you want a hosted model, switch to `CUSTOM_OPENAI_COMPATIBLE` and fill in the provider base URL, API key, and model. By default, custom-provider failures fall back to the deterministic extractor via `LLM_PROVIDER_ON_ERROR=FALLBACK_TO_RULE_BASED`, which keeps seeded demos running even if the gateway rejects structured requests.
 
 ## Key files
 
